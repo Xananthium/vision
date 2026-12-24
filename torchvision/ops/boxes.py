@@ -312,6 +312,8 @@ def box_area(boxes: Tensor, fmt: str = "xyxy") -> Tensor:
 # implementation from https://github.com/kuangliu/torchcv/blob/master/torchcv/utils/box.py
 # with slight modifications
 def _box_inter_union(boxes1: Tensor, boxes2: Tensor, fmt: str = "xyxy") -> tuple[Tensor, Tensor]:
+    boxes1 = _upcast(boxes1)
+    boxes2 = _upcast(boxes2)
     area1 = box_area(boxes1, fmt=fmt)
     area2 = box_area(boxes2, fmt=fmt)
 
@@ -339,7 +341,7 @@ def _box_inter_union(boxes1: Tensor, boxes2: Tensor, fmt: str = "xyxy") -> tuple
             boxes1[..., None, :2] + boxes1[..., None, 2:] / 2, boxes2[..., None, :, :2] + boxes2[..., None, :, 2:] / 2
         )  # [N,M,2]
 
-    wh = _upcast(rb - lt).clamp(min=0)  # [N,M,2]
+    wh = (rb - lt).clamp(min=0)  # [N,M,2]
     inter = wh[..., 0] * wh[..., 1]  # [N,M]
 
     union = area1[..., None] + area2[..., None, :] - inter
@@ -424,13 +426,15 @@ def generalized_box_iou(boxes1: Tensor, boxes2: Tensor) -> Tensor:
     if not torch.jit.is_scripting() and not torch.jit.is_tracing():
         _log_api_usage_once(generalized_box_iou)
 
+    boxes1 = _upcast(boxes1)
+    boxes2 = _upcast(boxes2)
     inter, union = _box_inter_union(boxes1, boxes2)
     iou = inter / union
 
     lti = torch.min(boxes1[..., None, :2], boxes2[..., None, :, :2])
     rbi = torch.max(boxes1[..., None, 2:], boxes2[..., None, :, 2:])
 
-    whi = _upcast(rbi - lti).clamp(min=0)  # [N,M,2]
+    whi = (rbi - lti).clamp(min=0)  # [N,M,2]
     areai = whi[..., 0] * whi[..., 1]
 
     return iou - (areai - union) / areai

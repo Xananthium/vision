@@ -1844,6 +1844,26 @@ class TestBoxIou(TestIouBase):
     def test_iou(self, actual_box1, actual_box2, dtypes, atol, expected, fmt):
         self._run_test(partial(ops.box_iou, fmt=fmt), actual_box1, actual_box2, dtypes, atol, expected, fmt)
 
+    @pytest.mark.parametrize(
+        "dtype, fmt, boxes1, boxes2, expected",
+        [
+            (torch.uint8, "xyxy", [[0, 0, 1, 1]], [[2, 2, 3, 3]], 0.0),
+            (torch.float16, "xyxy", [[1, 0, 4096, 1]], [[1, 0, 4096, 1]], 1.0),
+            (torch.uint8, "xywh", [[200, 0, 100, 100]], [[220, 0, 10, 100]], 0.1),
+            (torch.int16, "xywh", [[20000, 0, 20000, 100]], [[25000, 0, 1000, 100]], 0.05),
+            (torch.float16, "xywh", [[40000, 0, 40000, 100]], [[40000, 0, 40000, 100]], 1.0),
+            (torch.float16, "xywh", [[2048, 0, 1, 1]], [[2048, 0, 1, 1]], 1.0),
+            (torch.bfloat16, "xywh", [[256, 0, 1, 1]], [[256, 0, 1, 1]], 1.0),
+            (torch.float16, "cxcywh", [[2048, 1, 1, 1]], [[2048, 1, 1, 1]], 1.0),
+            (torch.bfloat16, "cxcywh", [[256, 1, 1, 1]], [[256, 1, 1, 1]], 1.0),
+        ],
+    )
+    def test_iou_upcast_before_arithmetic(self, dtype, fmt, boxes1, boxes2, expected):
+        boxes1 = torch.tensor(boxes1, dtype=dtype)
+        boxes2 = torch.tensor(boxes2, dtype=dtype)
+        actual = ops.box_iou(boxes1, boxes2, fmt=fmt)
+        torch.testing.assert_close(actual, torch.tensor([[expected]]))
+
     @pytest.mark.parametrize("fmt", ["xyxy", "xywh", "cxcywh"])
     def test_iou_jit(self, fmt):
         class IoUJit(torch.nn.Module):
@@ -1883,6 +1903,20 @@ class TestGeneralizedBoxIou(TestIouBase):
     )
     def test_iou(self, actual_box1, actual_box2, dtypes, atol, expected):
         self._run_test(ops.generalized_box_iou, actual_box1, actual_box2, dtypes, atol, expected)
+
+    @pytest.mark.parametrize(
+        "dtype, boxes1, boxes2, expected",
+        [
+            (torch.uint8, [[0, 0, 1, 1]], [[2, 2, 3, 3]], -7 / 9),
+            (torch.float16, [[1, 0, 4096, 1]], [[1, 0, 4096, 1]], 1.0),
+            (torch.bfloat16, [[1, 0, 1024, 1]], [[1, 0, 1024, 1]], 1.0),
+        ],
+    )
+    def test_iou_upcast_before_arithmetic(self, dtype, boxes1, boxes2, expected):
+        boxes1 = torch.tensor(boxes1, dtype=dtype)
+        boxes2 = torch.tensor(boxes2, dtype=dtype)
+        actual = ops.generalized_box_iou(boxes1, boxes2)
+        torch.testing.assert_close(actual, torch.tensor([[expected]]))
 
     def test_iou_jit(self):
         self._run_jit_test(ops.generalized_box_iou, INT_BOXES)
