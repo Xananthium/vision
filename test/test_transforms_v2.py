@@ -5722,6 +5722,52 @@ class TestClampBoundingBoxes:
     def test_functional(self, format, clamping_mode):
         check_functional(F.clamp_bounding_boxes, make_bounding_boxes(format=format, clamping_mode=clamping_mode))
 
+    @pytest.mark.parametrize("angle", [-0.05, 0.0, 0.05])
+    @pytest.mark.parametrize("format", ["CXCYWHR", "XYWHR", "XYXYXYXY"])
+    def test_hard_clamp_left_edge(self, angle, format):
+        boxes = tv_tensors.BoundingBoxes(
+            [[10, 100, 60, 40, angle]],
+            format="CXCYWHR",
+            canvas_size=(200, 300),
+            clamping_mode="hard",
+            dtype=torch.float64,
+        )
+        # Only the left edge is clipped. At these angles the maximum keeps
+        # the full height and slides the left side until one corner touches x=0.
+        c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+        width = 30 + (10 - 20 * abs(s)) / c
+        shift = (60 - width) / 2
+        expected = tv_tensors.wrap(
+            torch.tensor([[10 + c * shift, 100 - s * shift, width, 40, angle]], dtype=boxes.dtype), like=boxes
+        )
+        actual = F.clamp_bounding_boxes(F.convert_bounding_box_format(boxes, new_format=format))
+        assert_close(actual, F.convert_bounding_box_format(expected, new_format=format))
+
+    def test_hard_clamp_thin_box(self):
+        # Estimating the angle from the short edge alone magnifies float32
+        # rounding at the opposite end of this box.
+        boxes = torch.tensor([[250.0, 42.0, 0.021, 307.0, -45.0]])
+        corners = F.convert_bounding_box_format(boxes, old_format="CXCYWHR", new_format="XYXYXYXY")
+        actual = F.clamp_bounding_boxes(
+            corners, format=tv_tensors.BoundingBoxFormat.XYXYXYXY, canvas_size=(200, 300), clamping_mode="hard"
+        ).view(4, 2)
+        # The width direction is (1, 1) / sqrt(2). Every corner must stay
+        # in the original strip, and the result must have positive length.
+        assert (actual.sum(1) - 292).abs().max() <= 0.021 / math.sqrt(2) + 1e-4
+        assert actual[:, 1].max() > 150
+
+    def test_hard_clamp_opposite_edges(self):
+        # At 45 degrees, width + height cannot exceed 200 * sqrt(2).
+        # The maximum area is attained by a square.
+        boxes = torch.tensor([[150, 100, 600, 600, 45], [10, 10, 2, 2, 30], [-10, -10, 2, 2, 30]], dtype=torch.float32)
+        actual = F.clamp_bounding_boxes(
+            boxes, format=tv_tensors.BoundingBoxFormat.CXCYWHR, canvas_size=(200, 300), clamping_mode="hard"
+        )
+        side = 100 * math.sqrt(2)
+        assert_close(actual[0, 2:], torch.tensor([side, side, 45]))
+        assert_close(actual[1], boxes[1])
+        assert_close(actual[2, 2:4], torch.zeros(2))
+
     def test_errors(self):
         input_tv_tensor = make_bounding_boxes()
         input_pure_tensor = input_tv_tensor.as_subclass(torch.Tensor)

@@ -480,25 +480,11 @@ def _get_intersection_point(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
 
 def _clamp_y_intercept(
-    bounding_boxes: torch.Tensor,
+    b: torch.Tensor,
     original_bounding_boxes: torch.Tensor,
     canvas_size: tuple[int, int],
-    clamping_mode: CLAMPING_MODE_TYPE,
 ) -> torch.Tensor:
-    """
-    Apply clamping to bounding box y-intercepts. This function handles two clamping strategies:
-    - Hard clamping: Ensures all box vertices stay within canvas boundaries, finding the largest
-      angle-preserving box enclosed within the original box and the image canvas.
-    - Soft clamping: Allows some vertices to extend beyond the canvas, finding the smallest
-      angle-preserving box that encloses the intersection of the original box and the image canvas.
-
-    The function first calculates the slopes and y-intercepts of the lines forming the bounding box,
-    then applies various constraints to ensure the clamping conditions are respected.
-    """
-
-    # Calculate slopes and y-intercepts for bounding boxes
-    a, b = _get_slope_and_intercept(bounding_boxes)
-    a1, a2, a3, a4 = a.unbind(-1)
+    """Clamp the left edge's intercepts for soft clamping."""
     b1, b2, b3, b4 = b.unbind(-1)
 
     # Get y-intercepts from original bounding boxes
@@ -508,36 +494,6 @@ def _clamp_y_intercept(
     # Soft clamping: Clamp y-intercepts within canvas boundaries
     b1 = b2.clamp(b1, b3).clamp(0, canvas_size[0])
     b4 = b3.clamp(b2, b4).clamp(0, canvas_size[0])
-
-    if clamping_mode is not None and clamping_mode == "hard":
-        # Hard clamping: Average b1 and b4, and adjust b2 and b3 for maximum area
-        b1 = b4 = (b1 + b4) / 2
-
-        # Calculate candidate values for b2 based on geometric constraints
-        b2_candidates = torch.stack(
-            [
-                b1 * a2 / a1,  # Constraint at y=0
-                b3 * a2 / a3,  # Constraint at y=0
-                (a1 - a2) * canvas_size[1] + b1,  # Constraint at x=canvas_width
-                (a3 - a2) * canvas_size[1] + b3,  # Constraint at x=canvas_width
-            ],
-            dim=1,
-        )
-        # Take maximum value that doesn't exceed original b2
-        b2 = torch.max(b2_candidates, dim=1)[0].clamp(max=b2)
-
-        # Calculate candidate values for b3 based on geometric constraints
-        b3_candidates = torch.stack(
-            [
-                canvas_size[0] * (1 - a3 / a4) + b4 * a3 / a4,  # Constraint at y=canvas_height
-                canvas_size[0] * (1 - a3 / a2) + b2 * a3 / a2,  # Constraint at y=canvas_height
-                (a2 - a3) * canvas_size[1] + b2,  # Constraint at x=canvas_width
-                (a4 - a3) * canvas_size[1] + b4,  # Constraint at x=canvas_width
-            ],
-            dim=1,
-        )
-        # Take minimum value that doesn't go below original b3
-        b3 = torch.min(b3_candidates, dim=1)[0].clamp(min=b3)
 
     # Final clamping to ensure y-intercepts are within original box bounds
     b1.clamp_(b1m, b3m)
@@ -552,7 +508,6 @@ def _clamp_along_y_axis(
     bounding_boxes: torch.Tensor,
     original_bounding_boxes: torch.Tensor,
     canvas_size: tuple[int, int],
-    clamping_mode: CLAMPING_MODE_TYPE,
 ) -> torch.Tensor:
     """
     Adjusts bounding boxes along the y-axis based on specific conditions.
@@ -565,7 +520,6 @@ def _clamp_along_y_axis(
         bounding_boxes (torch.Tensor): A tensor containing bounding box coordinates.
         original_bounding_boxes (torch.Tensor): The original bounding boxes before any clamping is applied.
         canvas_size (tuple[int, int]): The size of the canvas as (height, width).
-        clamping_mode (str, optional): The clamping strategy to use.
 
     Returns:
         torch.Tensor: The adjusted bounding boxes.
@@ -577,7 +531,7 @@ def _clamp_along_y_axis(
     # Calculate slopes (a) and y-intercepts (b) for all lines in the bounding boxes
     a, b = _get_slope_and_intercept(bounding_boxes)
     x1, y1, x2, y2, x3, y3, x4, y4 = bounding_boxes.unbind(-1)
-    b = _clamp_y_intercept(bounding_boxes, original_bounding_boxes, canvas_size, clamping_mode)
+    b = _clamp_y_intercept(b, original_bounding_boxes, canvas_size)
 
     case_a = _get_intersection_point(a, b)
     case_b = bounding_boxes.clone()
@@ -599,6 +553,127 @@ def _clamp_along_y_axis(
     return bounding_boxes.reshape(original_shape)
 
 
+def _max_area_half_sizes(u: torch.Tensor, v: torch.Tensor, limits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    # Each row bounds p*x + q*y by 1. Any convex combination of rows
+    # gives x*y <= 1/(4*p*q), with equality at x=1/(2*p), y=1/(2*q).
+    # At the maximum of p*q over the convex hull the gradient (q, p)
+    # supports the hull, so these x, y satisfy every row. The maximum lies
+    # on an edge. Test the stationary point of each segment and its vertices.
+    # Empty intersections are masked out by the caller.
+    limits = torch.where(limits > 0, limits, 1.0)
+    p, q = u / limits, v / limits
+    i, j = torch.triu_indices(p.size(1), p.size(1), offset=1, device=p.device).unbind()
+    # The product along each segment is quadratic. Only form the two
+    # interpolated coordinates for the winning pair.
+    curvature = (p[:, i] - p[:, j]) * (q[:, j] - q[:, i])
+    values = p * q
+    start, end = values[:, i], values[:, j]
+    t = (0.5 + (end - start) / torch.where(curvature > 0, 2 * curvature, 1.0)).clamp(0, 1)
+    t = torch.where(curvature > 0, t, (end > start).to(t.dtype))
+    scores = torch.lerp(start, end, t) + curvature * t * (1 - t)
+    index = scores.argmax(dim=1, keepdim=True)
+    i, j, t = i[index], j[index], t.gather(1, index)
+    x = 0.5 / torch.lerp(p.gather(1, i), p.gather(1, j), t).squeeze(1)
+    y = 0.5 / torch.lerp(q.gather(1, i), q.gather(1, j), t).squeeze(1)
+    # Correct roundoff on the tightest constraint.
+    scale = (p * x[:, None] + q * y[:, None]).amax(1)
+    return x / scale, y / scale
+
+
+def _center_projection(
+    horizontal: tuple[torch.Tensor, torch.Tensor],
+    vertical: tuple[torch.Tensor, torch.Tensor],
+    p: torch.Tensor,
+    q: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> torch.Tensor:
+    # Relative to the input center, the other coordinate must lie in three
+    # intervals: the canvas, |cos*x - sin*y| <= p and |sin*x + cos*y| <= q.
+    # Pairwise overlap is sufficient. Reflect y so sin is nonnegative.
+    left, right = horizontal
+    low, high = vertical
+    low, high = torch.where(sin < 0, -high, low), torch.where(sin < 0, -low, high)
+    sin = sin.abs()
+    extent = cos * p + sin * q
+    lo = torch.maximum(left, (sin * low - p) / cos).clamp(min=-extent)
+    hi = torch.minimum(right, (sin * high + p) / cos).clamp(max=extent)
+    # Impose the near-parallel constraint last, within those bounds.
+    scale = torch.where(sin == 0, 1.0, sin)
+    lower = ((-q - cos * high) / scale).clamp(min=lo, max=hi)
+    upper = ((q - cos * low) / scale).clamp(min=lo, max=hi)
+    return torch.where(sin == 0, lo + hi, lower + upper) / 2
+
+
+def _hard_clamp_rotated_bounding_boxes(
+    boxes: torch.Tensor, format: BoundingBoxFormat, canvas_size: tuple[int, int]
+) -> torch.Tensor:
+    shape = boxes.shape
+    boxes = boxes.reshape(-1, shape[-1])
+    # Distances to nearly parallel edges can be much smaller than the
+    # coordinates themselves. MPS does not support float64.
+    values = boxes.float() if boxes.device.type == "mps" else boxes.double()
+    if format == BoundingBoxFormat.XYXYXYXY:
+        x1, y1, x2, y2, x3, y3, x4, y4 = values.unbind(1)
+        cx, cy = (x1 + x3) / 2, (y1 + y3) / 2
+        # Align the two edges before adding them. Their sum has length w + h,
+        # so a short first edge cannot amplify rounding errors in the angle.
+        w = torch.linalg.vector_norm(values[:, 2:4] - values[:, :2], dim=1)
+        h = torch.linalg.vector_norm(values[:, 6:8] - values[:, :2], dim=1)
+        cos = (x2 - x1) + (y4 - y1)
+        sin = (y1 - y2) + (x4 - x1)
+        angle = torch.rad2deg(torch.atan2(sin, torch.where(w + h > 0, cos, 1.0)))
+    else:
+        cx, cy, w, h, angle = _convert_bounding_box_format(values, format, BoundingBoxFormat.CXCYWHR).unbind(1)
+    x0, y0 = canvas_size[1] / 2, canvas_size[0] / 2
+    # Keep cos positive and bounded away from zero for the projections.
+    turns = (angle / 90).round()
+    swap = turns.remainder(2) != 0
+    w, h = torch.where(swap, h, w) / 2, torch.where(swap, w, h) / 2
+    radians = torch.deg2rad(angle - 90 * turns)
+    c, s = radians.cos(), radians.sin()
+    a, b = c, s.abs()
+    # Centers of a candidate rectangle must lie in both eroded rectangles.
+    # Their four separating axes and the original side lengths give six constraints.
+    one, zero = torch.ones_like(w), torch.zeros_like(w)
+    ab = a * b
+    u = torch.stack([one, zero, a, b, one, ab], 1)
+    v = torch.stack([zero, one, b, a, ab, one], 1)
+    mx, my = a * w + b * h, b * w + a * h
+    # Compute signed distances directly to preserve small overlaps at the borders.
+    left, right = cx, canvas_size[1] - cx
+    top, bottom = cy, canvas_size[0] - cy
+    margin_x, margin_y = torch.minimum(left, right), torch.minimum(top, bottom)
+    near, far = torch.where(s < 0, top, bottom), torch.where(s < 0, bottom, top)
+    margin_u = torch.minimum(a * left + b * near, a * right + b * far)
+    margin_v = torch.minimum(b * left + a * far, b * right + a * near)
+    limits = torch.stack(
+        [
+            w,
+            h,
+            ((margin_x + mx) / 2).clamp(max=x0),
+            ((margin_y + my) / 2).clamp(max=y0),
+            (margin_u + w) / 2,
+            (margin_v + h) / 2,
+        ],
+        1,
+    )
+    x, y = _max_area_half_sizes(u, v, limits)
+    p, q = (w - x).clamp(min=0), (h - y).clamp(min=0)
+    rx, ry = a * x + b * y, b * x + a * y
+    horizontal, vertical = (rx - left, right - rx), (ry - top, bottom - ry)
+    # The center of the axis-aligned bounding box of a planar convex set
+    # lies in that set. Take the midpoint of each feasible projection.
+    center_x = cx + _center_projection(horizontal, vertical, p, q, c, s)
+    center_y = cy + _center_projection(vertical, horizontal, q, p, c, -s)
+    x, y = torch.where(swap, y, x), torch.where(swap, x, y)
+    out = torch.stack([center_x, center_y, 2 * x, 2 * y, angle], 1)
+    out = torch.where((limits > 0).all(1, keepdim=True), out, 0.0)
+    out = _convert_bounding_box_format(out, BoundingBoxFormat.CXCYWHR, format, inplace=True)
+    inside = (mx <= margin_x) & (my <= margin_y)
+    return torch.where(inside[:, None], boxes, out.to(boxes.dtype)).reshape(shape)
+
+
 def _clamp_rotated_bounding_boxes(
     bounding_boxes: torch.Tensor,
     format: BoundingBoxFormat,
@@ -608,7 +683,8 @@ def _clamp_rotated_bounding_boxes(
     """
     Clamp rotated bounding boxes to ensure they stay within the canvas boundaries.
 
-    This function handles rotated bounding boxes by:
+    Hard clamping finds the largest angle-preserving rectangle inside both the box and the canvas.
+    Soft clamping works by:
     1. Converting them to XYXYXYXY format (8 coordinates representing 4 corners).
     2. Re-ordering the points in the bounding boxes to ensure (x1, y1) corresponds to the point with the lowest x value
     2. Translates the points (x1, y1), (x2, y2) and (x3, y3)
@@ -627,6 +703,9 @@ def _clamp_rotated_bounding_boxes(
     """
     if clamping_mode is None:
         return bounding_boxes.clone()
+    if clamping_mode == "hard":
+        return _hard_clamp_rotated_bounding_boxes(bounding_boxes, format, canvas_size)
+
     original_shape = bounding_boxes.shape
     bounding_boxes = bounding_boxes.clone()
     out_boxes = (
@@ -639,7 +718,7 @@ def _clamp_rotated_bounding_boxes(
     for _ in range(4):  # Iterate over the 4 vertices.
         indices, out_boxes = _order_bounding_boxes_points(out_boxes)
         _, original_boxes = _order_bounding_boxes_points(original_boxes, indices)
-        out_boxes = _clamp_along_y_axis(out_boxes, original_boxes, canvas_size, clamping_mode)
+        out_boxes = _clamp_along_y_axis(out_boxes, original_boxes, canvas_size)
         _, out_boxes = _order_bounding_boxes_points(out_boxes, indices)
         _, original_boxes = _order_bounding_boxes_points(original_boxes, indices)
         # rotate 90 degrees counter clock wise
